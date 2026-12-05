@@ -84,7 +84,8 @@ func (c *videoClient) do(ctx context.Context, method, path string, body, out any
 	u := c.baseURL + "/api/v2/video" + path + "?api_key=" + url.QueryEscape(c.apiKey)
 	req, err := http.NewRequestWithContext(ctx, method, u, rdr)
 	if err != nil {
-		return err
+		// The URL carries the API key; don't echo it.
+		return fmt.Errorf("GetStream video API %s %s: invalid request (check %s)", method, path, envVideoURL)
 	}
 	req.Header.Set("Authorization", c.serverToken())
 	req.Header.Set("stream-auth-type", "jwt")
@@ -118,12 +119,21 @@ func (c *videoClient) do(ctx context.Context, method, path string, body, out any
 
 func callTypePath(name string) string { return "/calltypes/" + url.PathEscape(name) }
 
+// complete rejects a 2xx answer without the call type in it: an empty base would make
+// an update merge into nothing and reset the categories it sends.
+func (r *callTypeResponse) complete(op string) (*callTypeResponse, error) {
+	if r.Name == "" || r.Settings == nil {
+		return nil, fmt.Errorf("GetStream video API %s: response has no call type (name or settings missing)", op)
+	}
+	return r, nil
+}
+
 func (c *videoClient) getCallType(ctx context.Context, name string) (*callTypeResponse, error) {
 	var out callTypeResponse
 	if err := c.do(ctx, http.MethodGet, callTypePath(name), nil, &out); err != nil {
 		return nil, err
 	}
-	return &out, nil
+	return out.complete("get " + name)
 }
 
 func (c *videoClient) createCallType(ctx context.Context, name string) (*callTypeResponse, error) {
@@ -131,7 +141,7 @@ func (c *videoClient) createCallType(ctx context.Context, name string) (*callTyp
 	if err := c.do(ctx, http.MethodPost, "/calltypes", map[string]any{"name": name}, &out); err != nil {
 		return nil, err
 	}
-	return &out, nil
+	return out.complete("create " + name)
 }
 
 // updateCallType sends only the non-nil parts. The API replaces each settings
@@ -151,7 +161,7 @@ func (c *videoClient) updateCallType(ctx context.Context, name string, settings,
 	if err := c.do(ctx, http.MethodPut, callTypePath(name), body, &out); err != nil {
 		return nil, err
 	}
-	return &out, nil
+	return out.complete("update " + name)
 }
 
 func (c *videoClient) deleteCallType(ctx context.Context, name string) error {

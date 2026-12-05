@@ -20,7 +20,7 @@ terraform {
   required_providers {
     getstream = {
       source  = "linguado-dev/getstream"
-      version = "~> 0.3.1"
+      version = "~> 0.4"
     }
   }
 }

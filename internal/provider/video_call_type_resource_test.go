@@ -12,6 +12,8 @@ import (
 )
 
 // Per-process random suffix, like the channel type test, so parallel runs don't collide.
+var acctestAdminGrants []string
+
 var acctestVideoCallTypeName = "tf_acctest_vct_" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
 
 // TestAccVideoCallTypeResource runs create, import, update and destroy against the
@@ -66,11 +68,8 @@ resource "getstream_video_call_type" "test" {
 func testAccCheckVideoCallTypeLive(maxSeconds float64, device string) resource.TestCheckFunc {
 	return func(*terraform.State) error {
 		c := newVideoClient(firstEnv(envAPIKeyNames), firstEnv(envAPISecretNames))
-		var got *callTypeResponse
-		_, err := pollConsistent(context.Background(), func(ctx context.Context) (*callTypeResponse, error) {
-			ct, err := c.getCallType(ctx, acctestVideoCallTypeName)
-			got = ct
-			return ct, err
+		got, err := pollConsistent(context.Background(), func(ctx context.Context) (*callTypeResponse, error) {
+			return c.getCallType(ctx, acctestVideoCallTypeName)
 		}, func(ct *callTypeResponse) bool {
 			l, _ := ct.Settings["limits"].(map[string]any)
 			return l["max_duration_seconds"] == maxSeconds
@@ -89,8 +88,16 @@ func testAccCheckVideoCallTypeLive(maxSeconds float64, device string) resource.T
 			return fmt.Errorf("ring lost its unconfigured keys: %v", ring)
 		case audio["default_device"] != device:
 			return fmt.Errorf("audio = %v", audio)
-		case len(got.Grants["user"]) != 3 || len(got.Grants["admin"]) == 0:
-			return fmt.Errorf("grants = %v", got.Grants)
+		case !sameSet(got.Grants["user"], []string{"create-call", "join-call", "read-call"}):
+			return fmt.Errorf("user grants = %v", got.Grants["user"])
+		case len(got.Grants["admin"]) == 0:
+			return fmt.Errorf("admin grants lost: %v", got.Grants)
+		}
+		// The unmanaged admin role must not change between steps.
+		if acctestAdminGrants == nil {
+			acctestAdminGrants = got.Grants["admin"]
+		} else if !sameSet(got.Grants["admin"], acctestAdminGrants) {
+			return fmt.Errorf("admin grants changed: %v → %v", acctestAdminGrants, got.Grants["admin"])
 		}
 		return nil
 	}

@@ -109,12 +109,13 @@ func (r *videoCallTypeResource) Create(ctx context.Context, req resource.CreateR
 		return
 	}
 	if got, err = r.applyDesired(ctx, data, got); err != nil {
-		resp.Diagnostics.AddError("Error configuring video call type",
-			fmt.Sprintf("%q was created but configuring it failed (the next apply retries): %s", name, err))
-		// Keep it in state so the next apply updates it instead of failing on "already exists".
-		resp.Diagnostics.Append(resp.State.Set(ctx, &videoCallTypeModel{
-			Name: data.Name, Settings: types.StringNull(), NotificationSettings: types.StringNull(), Grants: types.MapNull(grantsElemType),
-		})...)
+		// Roll back so the resource isn't half-made: state would only taint it, and
+		// the next apply would replace it anyway.
+		msg := fmt.Sprintf("%q was created but configuring it failed, so it was deleted again: %s", name, err)
+		if derr := r.client.deleteCallType(ctx, name); derr != nil && !isNotFound(derr) {
+			msg = fmt.Sprintf("%q was created but configuring it failed (%s), and deleting it failed too (%s): remove it or import it before the next apply", name, err, derr)
+		}
+		resp.Diagnostics.AddError("Error configuring video call type", msg)
 		return
 	}
 	resp.Diagnostics.Append(r.setFromRemote(ctx, &resp.State, got, data)...)
@@ -152,14 +153,33 @@ func (r *videoCallTypeResource) Read(ctx context.Context, req resource.ReadReque
 }
 
 func (r *videoCallTypeResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
-	var data videoCallTypeModel
+	var data, prior videoCallTypeModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &data)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 	name := data.Name.ValueString()
 	tflog.Debug(ctx, "Updating video call type on GetStream.io", map[string]any{"name": name})
-	current, err := r.client.getCallType(ctx, name)
+	// The update merges into this read, so it must not be a stale replica (#17): right
+	// after our own write, wait until the read shows that write, and refuse otherwise.
+	read := func(c context.Context) (*callTypeResponse, error) { return r.client.getCallType(c, name) }
+	var current *callTypeResponse
+	var err error
+	if want, ok := recentWrite(ctx, req.Private, time.Now()); ok {
+		shows := func(g *callTypeResponse) bool {
+			m, d := videoCallTypeFromRemote(ctx, g, prior)
+			return !d.HasError() && videoCallTypeFingerprint(m) == want
+		}
+		current, err = pollConsistent(ctx, read, shows)
+		if err == nil && !shows(current) {
+			resp.Diagnostics.AddError("Error reading video call type before update",
+				fmt.Sprintf("GetStream still returns %q without the previous apply's changes; retry in a minute so the update doesn't merge into stale settings", name))
+			return
+		}
+	} else {
+		current, err = read(ctx)
+	}
 	if err != nil {
 		resp.Diagnostics.AddError("Error reading video call type before update", err.Error())
 		return
@@ -287,8 +307,19 @@ func videoCallTypeFingerprint(m videoCallTypeModel) string {
 
 func grantsFromModel(ctx context.Context, v types.Map) (map[string][]string, diag.Diagnostics) {
 	out := map[string][]string{}
+	var diags diag.Diagnostics
+	for role, set := range v.Elements() {
+		if set.IsNull() || set.IsUnknown() {
+			// A null set would be sent as "no permissions"; [] says that explicitly.
+			diags.AddAttributeError(path.Root("grants").AtMapKey(role), "Invalid grants",
+				fmt.Sprintf("role %q has no permission set; use [] to clear its permissions", role))
+		}
+	}
+	if diags.HasError() {
+		return nil, diags
+	}
 	var raw map[string][]string
-	diags := v.ElementsAs(ctx, &raw, false)
+	diags.Append(v.ElementsAs(ctx, &raw, false)...)
 	for role, perms := range raw {
 		p := append([]string{}, perms...)
 		sort.Strings(p)

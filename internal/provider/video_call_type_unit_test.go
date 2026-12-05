@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"reflect"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -331,8 +332,10 @@ resource "getstream_video_call_type" "test" {
 				return fmt.Errorf("ring not merged: %v", ring)
 			case audio["default_device"] != device || audio["mic_default_on"] != true:
 				return fmt.Errorf("audio not merged: %v", audio)
-			case len(ct.Grants["user"]) != 2 || len(ct.Grants["admin"]) != 4:
-				return fmt.Errorf("grants: %v", ct.Grants)
+			case !sameSet(ct.Grants["user"], []string{"create-call", "join-call"}):
+				return fmt.Errorf("user grants: %v", ct.Grants["user"])
+			case !sameSet(ct.Grants["admin"], fakeDefaults("x").Grants["admin"]):
+				return fmt.Errorf("unmanaged admin grants changed: %v", ct.Grants["admin"])
 			}
 			return nil
 		}
@@ -358,4 +361,87 @@ resource "getstream_video_call_type" "test" {
 			{Config: cfg("earpiece"), Check: check("earpiece")},
 		},
 	})
+}
+
+func sameSet(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	seen := map[string]int{}
+	for _, x := range a {
+		seen[x]++
+	}
+	for _, x := range b {
+		if seen[x]--; seen[x] < 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func TestGrantsFromModel_NullRoleRejected(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	g, _ := types.MapValue(grantsElemType, map[string]attr.Value{"user": types.SetNull(types.StringType)})
+	if _, d := grantsFromModel(ctx, g); !d.HasError() {
+		t.Fatal("a null permission set must be rejected, not sent as 'no permissions'")
+	}
+	empty, _ := types.SetValue(types.StringType, []attr.Value{})
+	g, _ = types.MapValue(grantsElemType, map[string]attr.Value{"user": empty})
+	out, d := grantsFromModel(ctx, g)
+	if d.HasError() || out["user"] == nil || len(out["user"]) != 0 {
+		t.Fatalf("[] must clear the role explicitly: %v %v", out, d)
+	}
+}
+
+func TestVideoClient_IncompleteResponseRejected(t *testing.T) {
+	for _, body := range []string{`{}`, `null`, `{"name":"x"}`} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(body)) }))
+		t.Setenv(envVideoURL, srv.URL)
+		if _, err := newVideoClient("k", "s").getCallType(context.Background(), "x"); err == nil {
+			t.Errorf("%s: an answer without the call type must be an error", body)
+		}
+		srv.Close()
+	}
+}
+
+func TestVideoClient_RequestErrorRedactsKey(t *testing.T) {
+	t.Setenv(envVideoURL, "http://[::1")
+	_, err := newVideoClient("SECRETKEY", "s").getCallType(context.Background(), "x")
+	if err == nil || strings.Contains(err.Error(), "SECRETKEY") {
+		t.Fatalf("want an error without the key, got %v", err)
+	}
+}
+
+// A create whose configuration the API rejects is rolled back, not left half-made.
+func TestVideoCallTypeResource_FakeCreateRollback(t *testing.T) {
+	if _, err := exec.LookPath("terraform"); err != nil && os.Getenv("TF_ACC_TERRAFORM_PATH") == "" {
+		t.Skip("terraform not on PATH")
+	}
+	fake := newFakeStream("s3cret")
+	srv := httptest.NewServer(fake)
+	defer srv.Close()
+	t.Setenv("STREAM_CHAT_URL", srv.URL)
+	t.Setenv(envVideoURL, srv.URL)
+	t.Setenv(envAppName, "")
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config: `
+provider "getstream" {
+  api_key    = "key"
+  api_secret = "s3cret"
+}
+
+resource "getstream_video_call_type" "test" {
+  name     = "bad"
+  settings = jsonencode({ ring = { incoming_call_timeout_ms = 100 } })
+}
+`,
+			ExpectError: regexp.MustCompile(`deleted again`),
+		}},
+	})
+	if fake.get("bad") != nil {
+		t.Fatal("the rejected call type was left behind")
+	}
 }
