@@ -650,3 +650,36 @@ func TestVideoCallTypeResource_FakeNotificationSettings(t *testing.T) {
 		},
 	})
 }
+
+// The guard covers every field of a category the PUT replaced, not only the configured
+// ones: a stale replica that differs in an unconfigured sibling must be refused too,
+// or the next whole-category PUT would revert that sibling.
+func TestVideoCallTypeResource_FakeStaleSiblingRefused(t *testing.T) {
+	fake := fakeProviderEnv(t)
+	var putsBefore int
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: fakeConfig(`settings = jsonencode({ audio = { default_device = "speaker" } })`)},
+			{
+				PreConfig: func() {
+					fake.serveStale("normal-users", -1, func(ct *callTypeResponse) {
+						ct.Settings["audio"].(map[string]any)["mic_default_on"] = false
+					})
+					putsBefore = fake.putCount()
+				},
+				Config:      fakeConfig(`settings = jsonencode({ audio = { default_device = "speaker", hifi_audio_enabled = true } })`),
+				ExpectError: regexp.MustCompile(`without the previous apply's changes`),
+			},
+			{
+				PreConfig: func() {
+					if n := fake.putCount(); n != putsBefore {
+						t.Errorf("a refused update must send nothing; %d PUT(s) were sent", n-putsBefore)
+					}
+					fake.serveStale("normal-users", 0, func(*callTypeResponse) {})
+				},
+				Config: fakeConfig(`settings = jsonencode({ audio = { default_device = "speaker" } })`),
+			},
+		},
+	})
+}

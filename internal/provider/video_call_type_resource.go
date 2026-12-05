@@ -225,11 +225,16 @@ func (r *videoCallTypeResource) applyDesired(ctx context.Context, data videoCall
 	if err != nil {
 		return nil, nil, err
 	}
+	// Record every whole category the PUT replaced, as the response shows it: a later
+	// update re-sends those categories whole, so a read must match all of their fields,
+	// not just the configured ones.
 	sent := &sentParts{Grants: grants}
-	// Record the configured keys (not the merged categories): those are what a read
-	// must show for the write to have landed.
-	sent.Settings, _, _ = decodeJSONObject(data.Settings)
-	sent.Notification, _, _ = decodeJSONObject(data.NotificationSettings)
+	if settings != nil {
+		sent.Settings, _ = projectJSON(map[string]any(got.Settings), settings).(map[string]any)
+	}
+	if notification != nil {
+		sent.Notification = got.NotificationSettings
+	}
 	return got, sent, nil
 }
 
@@ -445,8 +450,8 @@ func (jsonObjectValidator) ValidateString(ctx context.Context, req validator.Str
 	}
 }
 
-// sentParts is what our PUTs inside the consistency window set: configured settings
-// and notification keys and grants roles. Kept in private state as "last_sent".
+// sentParts is what our PUTs inside the consistency window set: the whole settings
+// categories and notification settings as the API echoed them, and grants roles. Kept in private state as "last_sent".
 type sentParts struct {
 	Unix         int64               `json:"t"`
 	Settings     map[string]any      `json:"settings,omitempty"`
