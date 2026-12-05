@@ -230,7 +230,10 @@ func (r *videoCallTypeResource) applyDesired(ctx context.Context, data videoCall
 	// not just the configured ones.
 	sent := &sentParts{Grants: grants}
 	if settings != nil {
-		sent.Settings, _ = projectJSON(map[string]any(got.Settings), settings).(map[string]any)
+		sent.Settings = map[string]any{}
+		for k := range settings {
+			sent.Settings[k] = got.Settings[k]
+		}
 	}
 	if notification != nil {
 		sent.Notification = got.NotificationSettings
@@ -500,7 +503,7 @@ func recentSent(ctx context.Context, p privateState, now time.Time) (*sentParts,
 }
 
 // recordSent adds this PUT's values to the ones still inside the window (a later PUT
-// wins per key), so a stale read can't hide an earlier PUT's keys either. No PUT, no
+// wins per category), so a stale read can't hide an earlier PUT's keys either. No PUT, no
 // change: the previous record keeps guarding until it ages out.
 func recordSent(ctx context.Context, prev privateState, next privateState, now time.Time, sent *sentParts) {
 	if next == nil {
@@ -516,11 +519,15 @@ func recordSent(ctx context.Context, prev privateState, next privateState, now t
 		}
 	} else {
 		acc.Unix = now.Unix()
-		if sent.Settings != nil {
-			acc.Settings, _ = mergeJSON(acc.Settings, sent.Settings).(map[string]any)
+		// A later PUT replaced these categories whole, so its echo replaces ours.
+		for k, v := range sent.Settings {
+			if acc.Settings == nil {
+				acc.Settings = map[string]any{}
+			}
+			acc.Settings[k] = v
 		}
 		if sent.Notification != nil {
-			acc.Notification, _ = mergeJSON(acc.Notification, sent.Notification).(map[string]any)
+			acc.Notification = sent.Notification
 		}
 		for role, perms := range sent.Grants {
 			if acc.Grants == nil {
