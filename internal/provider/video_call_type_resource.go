@@ -108,7 +108,8 @@ func (r *videoCallTypeResource) Create(ctx context.Context, req resource.CreateR
 		resp.Diagnostics.AddError("Error creating video call type", err.Error())
 		return
 	}
-	if got, err = r.applyDesired(ctx, data, got); err != nil {
+	var sent *sentParts
+	if got, sent, err = r.applyDesired(ctx, data, got); err != nil {
 		// Roll back so the resource isn't half-made: state would only taint it, and
 		// the next apply would replace it anyway.
 		msg := fmt.Sprintf("%q was created but configuring it failed, so it was deleted again: %s", name, err)
@@ -120,6 +121,7 @@ func (r *videoCallTypeResource) Create(ctx context.Context, req resource.CreateR
 	}
 	resp.Diagnostics.Append(r.setFromRemote(ctx, &resp.State, got, data)...)
 	markWritten(ctx, resp.Private, time.Now(), videoCallTypeFingerprint(data))
+	recordSent(ctx, nil, resp.Private, time.Now(), sent)
 }
 
 func (r *videoCallTypeResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -153,26 +155,23 @@ func (r *videoCallTypeResource) Read(ctx context.Context, req resource.ReadReque
 }
 
 func (r *videoCallTypeResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
-	var data, prior videoCallTypeModel
+	var data videoCallTypeModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &data)...)
-	resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 	name := data.Name.ValueString()
 	tflog.Debug(ctx, "Updating video call type on GetStream.io", map[string]any{"name": name})
 	// The update merges into this read, so it must not be a stale replica (#17): right
-	// after our own write, wait until the read shows that write, and refuse otherwise.
+	// after our own PUTs, wait until the read shows everything they sent, and refuse
+	// otherwise. This checks what was sent, not the current configuration, which may
+	// no longer name those keys.
 	read := func(c context.Context) (*callTypeResponse, error) { return r.client.getCallType(c, name) }
 	var current *callTypeResponse
 	var err error
-	if want, ok := recentWrite(ctx, req.Private, time.Now()); ok {
-		shows := func(g *callTypeResponse) bool {
-			m, d := videoCallTypeFromRemote(ctx, g, prior)
-			return !d.HasError() && videoCallTypeFingerprint(m) == want
-		}
-		current, err = pollConsistent(ctx, read, shows)
-		if err == nil && !shows(current) {
+	if last, ok := recentSent(ctx, req.Private, time.Now()); ok {
+		current, err = pollConsistent(ctx, read, last.shownBy)
+		if err == nil && !last.shownBy(current) {
 			resp.Diagnostics.AddError("Error reading video call type before update",
 				fmt.Sprintf("GetStream still returns %q without the previous apply's changes; retry in a minute so the update doesn't merge into stale settings", name))
 			return
@@ -184,13 +183,14 @@ func (r *videoCallTypeResource) Update(ctx context.Context, req resource.UpdateR
 		resp.Diagnostics.AddError("Error reading video call type before update", err.Error())
 		return
 	}
-	got, err := r.applyDesired(ctx, data, current)
+	got, sent, err := r.applyDesired(ctx, data, current)
 	if err != nil {
 		resp.Diagnostics.AddError("Error updating video call type", err.Error())
 		return
 	}
 	resp.Diagnostics.Append(r.setFromRemote(ctx, &resp.State, got, data)...)
 	markWritten(ctx, resp.Private, time.Now(), videoCallTypeFingerprint(data))
+	recordSent(ctx, req.Private, resp.Private, time.Now(), sent)
 }
 
 func (r *videoCallTypeResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
@@ -212,16 +212,25 @@ func (r *videoCallTypeResource) ImportState(ctx context.Context, req resource.Im
 }
 
 // applyDesired writes the configured parts merged into current, or returns current
-// unchanged when nothing is configured.
-func (r *videoCallTypeResource) applyDesired(ctx context.Context, data videoCallTypeModel, current *callTypeResponse) (*callTypeResponse, error) {
+// unchanged (and nil parts) when nothing is configured.
+func (r *videoCallTypeResource) applyDesired(ctx context.Context, data videoCallTypeModel, current *callTypeResponse) (*callTypeResponse, *sentParts, error) {
 	settings, notification, grants, err := videoCallTypeUpdate(ctx, data, current)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if settings == nil && notification == nil && grants == nil {
-		return current, nil
+		return current, nil, nil
 	}
-	return r.client.updateCallType(ctx, data.Name.ValueString(), settings, notification, grants)
+	got, err := r.client.updateCallType(ctx, data.Name.ValueString(), settings, notification, grants)
+	if err != nil {
+		return nil, nil, err
+	}
+	sent := &sentParts{Grants: grants}
+	// Record the configured keys (not the merged categories): those are what a read
+	// must show for the write to have landed.
+	sent.Settings, _, _ = decodeJSONObject(data.Settings)
+	sent.Notification, _, _ = decodeJSONObject(data.NotificationSettings)
+	return got, sent, nil
 }
 
 func (r *videoCallTypeResource) setFromRemote(ctx context.Context, state interface {
@@ -433,5 +442,90 @@ func (v jsonObjectValidator) MarkdownDescription(ctx context.Context) string {
 func (jsonObjectValidator) ValidateString(ctx context.Context, req validator.StringRequest, resp *validator.StringResponse) {
 	if _, _, err := decodeJSONObject(req.ConfigValue); err != nil {
 		resp.Diagnostics.AddAttributeError(req.Path, "Invalid JSON object", "Expected a JSON object (use jsonencode): "+err.Error())
+	}
+}
+
+// sentParts is what our PUTs inside the consistency window set: configured settings
+// and notification keys and grants roles. Kept in private state as "last_sent".
+type sentParts struct {
+	Unix         int64               `json:"t"`
+	Settings     map[string]any      `json:"settings,omitempty"`
+	Notification map[string]any      `json:"notification,omitempty"`
+	Grants       map[string][]string `json:"grants,omitempty"`
+}
+
+const lastSentKey = "last_sent"
+
+// shownBy reports whether a read has every value we sent.
+func (p *sentParts) shownBy(g *callTypeResponse) bool {
+	if g == nil {
+		return false
+	}
+	if p.Settings != nil && !reflect.DeepEqual(projectJSON(map[string]any(g.Settings), p.Settings), any(p.Settings)) {
+		return false
+	}
+	if p.Notification != nil && !reflect.DeepEqual(projectJSON(map[string]any(g.NotificationSettings), p.Notification), any(p.Notification)) {
+		return false
+	}
+	for role, perms := range p.Grants {
+		got := append([]string{}, g.Grants[role]...)
+		sort.Strings(got)
+		if !reflect.DeepEqual(got, perms) && !(len(got) == 0 && len(perms) == 0) {
+			return false
+		}
+	}
+	return true
+}
+
+// recentSent returns our PUTs' values if the last one is inside consistencyWindow.
+func recentSent(ctx context.Context, p privateState, now time.Time) (*sentParts, bool) {
+	if p == nil {
+		return nil, false
+	}
+	b, d := p.GetKey(ctx, lastSentKey)
+	if d.HasError() || len(b) == 0 {
+		return nil, false
+	}
+	var s sentParts
+	if json.Unmarshal(b, &s) != nil || s.Unix == 0 {
+		return nil, false
+	}
+	age := now.Sub(time.Unix(s.Unix, 0))
+	return &s, age >= -time.Minute && age < consistencyWindow
+}
+
+// recordSent adds this PUT's values to the ones still inside the window (a later PUT
+// wins per key), so a stale read can't hide an earlier PUT's keys either. No PUT, no
+// change: the previous record keeps guarding until it ages out.
+func recordSent(ctx context.Context, prev privateState, next privateState, now time.Time, sent *sentParts) {
+	if next == nil {
+		return
+	}
+	acc := sentParts{}
+	if old, ok := recentSent(ctx, prev, now); ok {
+		acc = *old
+	}
+	if sent == nil {
+		if acc.Unix == 0 {
+			return
+		}
+	} else {
+		acc.Unix = now.Unix()
+		if sent.Settings != nil {
+			acc.Settings, _ = mergeJSON(acc.Settings, sent.Settings).(map[string]any)
+		}
+		if sent.Notification != nil {
+			acc.Notification, _ = mergeJSON(acc.Notification, sent.Notification).(map[string]any)
+		}
+		for role, perms := range sent.Grants {
+			if acc.Grants == nil {
+				acc.Grants = map[string][]string{}
+			}
+			acc.Grants[role] = perms
+		}
+	}
+	b, _ := json.Marshal(acc)
+	if d := next.SetKey(ctx, lastSentKey, b); d.HasError() {
+		tflog.Debug(ctx, "could not record sent values in private state", map[string]any{"diagnostics": d})
 	}
 }

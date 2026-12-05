@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -32,6 +33,32 @@ type fakeStream struct {
 	secret string
 	types  map[string]*callTypeResponse
 	puts   []map[string]any
+	// stale, when set, is what GET returns instead of the live call type (a lagging
+	// replica) for staleLeft more reads; -1 means for every read.
+	stale     *callTypeResponse
+	staleLeft int
+}
+
+func deepCopy(ct *callTypeResponse) *callTypeResponse {
+	b, _ := json.Marshal(ct)
+	var out callTypeResponse
+	_ = json.Unmarshal(b, &out)
+	return &out
+}
+
+// serveStale makes GET return a copy of the live call type, changed by edit, for n reads.
+func (f *fakeStream) serveStale(name string, n int, edit func(*callTypeResponse)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.stale = deepCopy(f.types[name])
+	edit(f.stale)
+	f.staleLeft = n
+}
+
+func (f *fakeStream) putCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.puts)
 }
 
 func newFakeStream(secret string) *fakeStream {
@@ -46,7 +73,7 @@ func fakeDefaults(name string) *callTypeResponse {
 			"audio":  map[string]any{"default_device": "earpiece", "speaker_default_on": true, "mic_default_on": true},
 			"limits": map[string]any{"max_duration_seconds": nil, "max_participants": nil},
 		},
-		NotificationSettings: map[string]any{"enabled": true, "call_ring": map[string]any{"enabled": true}},
+		NotificationSettings: map[string]any{"enabled": true, "call_ring": map[string]any{"enabled": true, "apns": map[string]any{"title": "ringing"}}},
 		Grants: map[string][]string{
 			"user":  {"create-call", "join-call", "read-call"},
 			"admin": {"create-call", "end-call", "join-call", "read-call"},
@@ -97,6 +124,13 @@ func (f *fakeStream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case f.types[name] == nil:
 		f.writeErr(w, http.StatusBadRequest, fmt.Sprintf("call type %s does not exist", name))
 	case r.Method == http.MethodGet:
+		if f.stale != nil && f.staleLeft != 0 {
+			if f.staleLeft > 0 {
+				f.staleLeft--
+			}
+			_ = json.NewEncoder(w).Encode(f.stale)
+			return
+		}
 		_ = json.NewEncoder(w).Encode(f.types[name])
 	case r.Method == http.MethodDelete:
 		delete(f.types, name)
@@ -485,4 +519,134 @@ func TestVideoCallTypeFromRemote_MissingKeyStaysManaged(t *testing.T) {
 	if m2, _ := videoCallTypeFromRemote(ctx, live, m); m2.Settings.ValueString() != `{"limits":{"max_duration_seconds":600}}` {
 		t.Fatalf("restored key not projected: %s", m2.Settings)
 	}
+}
+
+// fakeProviderEnv points the provider at a fresh fakeStream and shortens the
+// consistency budget so stale-read cases finish fast.
+func fakeProviderEnv(t *testing.T) *fakeStream {
+	t.Helper()
+	if _, err := exec.LookPath("terraform"); err != nil && os.Getenv("TF_ACC_TERRAFORM_PATH") == "" {
+		t.Skip("terraform not on PATH")
+	}
+	fake := newFakeStream("s3cret")
+	srv := httptest.NewServer(fake)
+	t.Cleanup(srv.Close)
+	t.Setenv("STREAM_CHAT_URL", srv.URL)
+	t.Setenv(envVideoURL, srv.URL)
+	t.Setenv(envAppName, "")
+	b, w, m := consistencyBudget, consistencyBackoff, consistencyMaxWait
+	consistencyBudget, consistencyBackoff, consistencyMaxWait = 1*time.Second, 10*time.Millisecond, 50*time.Millisecond
+	t.Cleanup(func() { consistencyBudget, consistencyBackoff, consistencyMaxWait = b, w, m })
+	return fake
+}
+
+func fakeConfig(body string) string {
+	return `
+provider "getstream" {
+  api_key    = "key"
+  api_secret = "s3cret"
+}
+
+resource "getstream_video_call_type" "test" {
+  name = "normal-users"
+` + body + `
+}
+`
+}
+
+// The merge-base guard follows what was PUT, not the current configuration: set a
+// key, stop managing settings, then change a sibling while the replica still shows the
+// pre-PUT value. The update must refuse and send nothing, or its whole-category PUT
+// would restore the old value.
+func TestVideoCallTypeResource_FakeStaleMergeBaseRefused(t *testing.T) {
+	fake := fakeProviderEnv(t)
+	var putsBefore int
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: fakeConfig(`settings = jsonencode({ audio = { default_device = "speaker" } })`)},
+			{Config: fakeConfig(``)},
+			{
+				PreConfig: func() {
+					fake.serveStale("normal-users", -1, func(ct *callTypeResponse) {
+						ct.Settings["audio"].(map[string]any)["default_device"] = "earpiece"
+					})
+					putsBefore = fake.putCount()
+				},
+				Config:      fakeConfig(`settings = jsonencode({ audio = { mic_default_on = false } })`),
+				ExpectError: regexp.MustCompile(`without the previous apply's changes`),
+			},
+			{
+				// Checked here: after the last step the harness destroys the call type.
+				PreConfig: func() {
+					if n := fake.putCount(); n != putsBefore {
+						t.Errorf("a refused update must send nothing; %d PUT(s) were sent", n-putsBefore)
+					}
+					if got := fake.get("normal-users").Settings["audio"].(map[string]any)["default_device"]; got != "speaker" {
+						t.Errorf("default_device = %v, want speaker kept", got)
+					}
+					fake.serveStale("normal-users", 0, func(*callTypeResponse) {})
+				},
+				Config: fakeConfig(``),
+			},
+		},
+	})
+}
+
+// A replica that catches up within the budget is waited for, and the update merges
+// into the fresh values.
+func TestVideoCallTypeResource_FakeStaleThenFresh(t *testing.T) {
+	fake := fakeProviderEnv(t)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: fakeConfig(`settings = jsonencode({ audio = { default_device = "speaker" } })`)},
+			{
+				PreConfig: func() {
+					fake.serveStale("normal-users", 3, func(ct *callTypeResponse) {
+						ct.Settings["audio"].(map[string]any)["default_device"] = "earpiece"
+					})
+				},
+				Config: fakeConfig(`settings = jsonencode({ audio = { default_device = "speaker", mic_default_on = false } })`),
+				Check: func(*terraform.State) error {
+					a := fake.get("normal-users").Settings["audio"].(map[string]any)
+					if a["default_device"] != "speaker" || a["mic_default_on"] != false || a["speaker_default_on"] != true {
+						return fmt.Errorf("audio = %v", a)
+					}
+					return nil
+				},
+			},
+		},
+	})
+}
+
+// notification_settings merges into the live object: a changed nested key lands,
+// unconfigured siblings survive, and refresh shows no diff (checked by the harness).
+func TestVideoCallTypeResource_FakeNotificationSettings(t *testing.T) {
+	fake := fakeProviderEnv(t)
+	check := func(enabled bool) resource.TestCheckFunc {
+		return func(*terraform.State) error {
+			n := fake.get("normal-users").NotificationSettings
+			ring, _ := n["call_ring"].(map[string]any)
+			apns, _ := ring["apns"].(map[string]any)
+			switch {
+			case ring["enabled"] != enabled:
+				return fmt.Errorf("call_ring.enabled = %v", ring["enabled"])
+			case n["enabled"] != true || apns["title"] != "ringing":
+				return fmt.Errorf("unconfigured keys lost: %v", n)
+			}
+			return nil
+		}
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: fakeConfig(`notification_settings = jsonencode({ call_ring = { enabled = false } })`),
+				Check: resource.ComposeAggregateTestCheckFunc(check(false),
+					resource.TestCheckResourceAttr("getstream_video_call_type.test", "notification_settings", `{"call_ring":{"enabled":false}}`)),
+			},
+			{Config: fakeConfig(`notification_settings = jsonencode({ call_ring = { enabled = true } })`), Check: check(true)},
+		},
+	})
 }
