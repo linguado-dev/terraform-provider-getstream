@@ -16,7 +16,7 @@ GetStream replaces a whole settings category (`ring`, `audio`, ...) on update, s
 ## Example Usage
 
 ```terraform
-# A 1:1 call type for free users: 10-minute cap, shorter missed-call timeout,
+# A call type for free users: 10-minute cap, shorter missed-call timeout,
 # speakerphone by default. Only the keys set here are managed; everything else
 # keeps GetStream's defaults.
 resource "getstream_video_call_type" "free" {

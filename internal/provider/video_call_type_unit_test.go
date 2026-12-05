@@ -200,7 +200,7 @@ func TestMergeAndProjectJSON(t *testing.T) {
 	}
 	live := map[string]any{"ring": map[string]any{"a": 1.0, "b": 2.0}, "audio": map[string]any{"d": "x"}}
 	proj := projectJSON(live, map[string]any{"ring": map[string]any{"b": 9.0, "gone": 1.0}})
-	if !reflect.DeepEqual(proj, map[string]any{"ring": map[string]any{"b": 2.0}}) {
+	if !reflect.DeepEqual(proj, map[string]any{"ring": map[string]any{"b": 2.0, "gone": nil}}) {
 		t.Errorf("project = %v", proj)
 	}
 }
@@ -443,5 +443,46 @@ resource "getstream_video_call_type" "test" {
 	})
 	if fake.get("bad") != nil {
 		t.Fatal("the rejected call type was left behind")
+	}
+}
+
+func TestVideoCallTypeUpdate_RefusesMissingCategory(t *testing.T) {
+	t.Parallel()
+	current := fakeDefaults("t")
+	delete(current.Settings, "ring")
+	data := videoCallTypeModel{Name: types.StringValue("t"), Settings: types.StringValue(`{"ring":{"missed_call_timeout_ms":15000}}`),
+		NotificationSettings: types.StringNull(), Grants: types.MapNull(grantsElemType)}
+	if _, _, _, err := videoCallTypeUpdate(context.Background(), data, current); err == nil {
+		t.Fatal("merging into a missing category would reset it; want an error")
+	}
+}
+
+func TestVideoCallTypeFingerprint_IgnoresSpelling(t *testing.T) {
+	t.Parallel()
+	base := videoCallTypeModel{Name: types.StringValue("t"), NotificationSettings: types.StringNull(), Grants: types.MapNull(grantsElemType)}
+	a, b := base, base
+	a.Settings = types.StringValue(`{ "limits": { "max_duration_seconds": 600 } }`)
+	b.Settings = types.StringValue(`{"limits":{"max_duration_seconds":600}}`)
+	if videoCallTypeFingerprint(a) != videoCallTypeFingerprint(b) {
+		t.Fatal("same JSON, different spelling, must fingerprint the same")
+	}
+}
+
+// A managed key the API stops returning must stay managed (shown as null), so a later
+// read that has it again projects it again.
+func TestVideoCallTypeFromRemote_MissingKeyStaysManaged(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	prior := videoCallTypeModel{Name: types.StringValue("t"), Settings: types.StringValue(`{"limits":{"max_duration_seconds":600}}`),
+		NotificationSettings: types.StringNull(), Grants: types.MapNull(grantsElemType)}
+	live := fakeDefaults("t")
+	live.Settings["limits"] = map[string]any{}
+	m, _ := videoCallTypeFromRemote(ctx, live, prior)
+	if m.Settings.ValueString() != `{"limits":{"max_duration_seconds":null}}` {
+		t.Fatalf("got %s", m.Settings)
+	}
+	live.Settings["limits"] = map[string]any{"max_duration_seconds": 600.0}
+	if m2, _ := videoCallTypeFromRemote(ctx, live, m); m2.Settings.ValueString() != `{"limits":{"max_duration_seconds":600}}` {
+		t.Fatalf("restored key not projected: %s", m2.Settings)
 	}
 }

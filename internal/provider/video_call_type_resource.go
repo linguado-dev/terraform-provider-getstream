@@ -246,12 +246,22 @@ func videoCallTypeUpdate(ctx context.Context, data videoCallTypeModel, current *
 	} else if ok && len(want) > 0 {
 		settings = map[string]any{}
 		for k, v := range want {
+			// GetStream replaces a category whole: merging into a missing one would reset
+			// its other fields, so refuse instead.
+			if _, isObj := v.(map[string]any); isObj {
+				if _, ok := current.Settings[k].(map[string]any); !ok {
+					return nil, nil, nil, fmt.Errorf("settings: the live call type has no %q category to merge into; refusing to send a partial one", k)
+				}
+			}
 			settings[k] = mergeJSON(current.Settings[k], v)
 		}
 	}
 	if want, ok, e := decodeJSONObject(data.NotificationSettings); e != nil {
 		return nil, nil, nil, fmt.Errorf("notification_settings: %w", e)
 	} else if ok && len(want) > 0 {
+		if current.NotificationSettings == nil {
+			return nil, nil, nil, fmt.Errorf("notification_settings: the live call type has none to merge into; refusing to send a partial object")
+		}
 		notification, _ = mergeJSON(map[string]any(current.NotificationSettings), want).(map[string]any)
 	}
 	if !data.Grants.IsNull() && !data.Grants.IsUnknown() {
@@ -301,8 +311,22 @@ func videoCallTypeFromRemote(ctx context.Context, got *callTypeResponse, prior v
 	return m, diags
 }
 
+// videoCallTypeFingerprint hashes the JSON attributes by meaning, not spelling, so a
+// read that projects to canonical JSON still matches a write configured with spacing.
 func videoCallTypeFingerprint(m videoCallTypeModel) string {
-	return fingerprint(m.Name, m.Settings, m.NotificationSettings, m.Grants)
+	return fingerprint(m.Name, canonicalJSON(m.Settings), canonicalJSON(m.NotificationSettings), m.Grants)
+}
+
+func canonicalJSON(v types.String) types.String {
+	obj, ok, err := decodeJSONObject(v)
+	if err != nil || !ok {
+		return v
+	}
+	b, err := json.Marshal(obj)
+	if err != nil {
+		return v
+	}
+	return types.StringValue(string(b))
 }
 
 func grantsFromModel(ctx context.Context, v types.Map) (map[string][]string, diag.Diagnostics) {
@@ -363,7 +387,8 @@ func projectJSONAttr(prior types.String, live map[string]any) (types.String, err
 }
 
 // projectJSON keeps the parts of live that shape names. Objects recurse; anything
-// else (scalars, arrays, null) is a leaf taken whole. A key live lacks is dropped.
+// else (scalars, arrays, null) is a leaf taken whole. A key live lacks becomes null,
+// so it shows as drift and stays managed (only the configuration can drop a key).
 func projectJSON(live, shape any) any {
 	s, ok := shape.(map[string]any)
 	if !ok {
@@ -372,9 +397,7 @@ func projectJSON(live, shape any) any {
 	l, _ := live.(map[string]any)
 	out := map[string]any{}
 	for k, sv := range s {
-		if lv, ok := l[k]; ok {
-			out[k] = projectJSON(lv, sv)
-		}
+		out[k] = projectJSON(l[k], sv)
 	}
 	return out
 }
