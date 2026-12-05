@@ -46,6 +46,8 @@ type getstreamProvider struct {
 // Configure methods.
 type providerData struct {
 	client *stream.Client
+	// video serves the Video API (call types), which the chat SDK doesn't cover.
+	video *videoClient
 	// appName / appOrg are read back from the app during Configure so data
 	// sources can surface them without another API round-trip.
 	appName string
@@ -87,6 +89,14 @@ func (pd *providerData) requireClient(add func(summary, detail string)) *stream.
 		return nil
 	}
 	return pd.client
+}
+
+// requireVideoClient is requireClient for resources on the Video API.
+func (pd *providerData) requireVideoClient(add func(summary, detail string)) *videoClient {
+	if pd.requireClient(add) == nil {
+		return nil
+	}
+	return pd.video
 }
 
 // providerModel maps the provider configuration schema.
@@ -170,7 +180,7 @@ func (p *getstreamProvider) Configure(ctx context.Context, req provider.Configur
 		return
 	}
 
-	pd := &providerData{client: client}
+	pd := &providerData{client: client, video: newVideoClient(apiKey, apiSecret)}
 	if app.App != nil {
 		pd.appName = app.App.Name
 		pd.appOrg = app.App.OrganizationName
@@ -200,6 +210,7 @@ func (p *getstreamProvider) Resources(ctx context.Context) []func() resource.Res
 		NewChannelTypeResource,
 		NewAppSettingsResource,
 		NewCommandResource,
+		NewVideoCallTypeResource,
 	}
 }
 
