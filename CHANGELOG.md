@@ -1,3 +1,9 @@
+## 0.4.0
+
+FEATURES:
+
+* **New resource:** `getstream_video_call_type` manages a Stream Video call type (`/video/calltypes`): create, read, update, delete and import by name. `settings` and `notification_settings` are JSON objects (`jsonencode`) and `grants` a role → permissions map; each manages only the keys or roles it names. GetStream replaces a whole settings category on update, so the provider reads the live call type and merges the configured keys into each category it sends. Reads after the provider's own writes poll like `getstream_channel_type` (#17). The Video API answers a missing call type with 400 "does not exist", which the provider treats as not found.
+
 ## 0.3.2
 
 BUG FIXES:

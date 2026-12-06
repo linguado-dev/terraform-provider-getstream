@@ -549,6 +549,10 @@ func knownString(v types.String) (string, bool) {
 }
 
 func isNotFound(err error) bool {
+	var videoErr *videoAPIError
+	if errors.As(err, &videoErr) {
+		return videoErr.notFound()
+	}
 	var apiErr stream.Error
 	if errors.As(err, &apiErr) {
 		return apiErr.StatusCode == http.StatusNotFound
